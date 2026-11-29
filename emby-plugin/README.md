@@ -6,7 +6,7 @@ Credits** in Emby, and keeps those markers when Emby refreshes the item's metada
 ## What problem does this solve?
 
 Emby has no API for writing intro or credits markers: it keeps them as chapter rows with a marker type (`IntroStart`,
-`IntroEnd`, `CreditsStart`), and `POST /Items/{id}` ignores chapters. This plugin adds an endpoint that writes those
+`IntroEnd`, `CreditsStart`, and `CreditsEnd` on supported servers), and `POST /Items/{id}` ignores chapters. This plugin adds an endpoint that writes those
 rows next to the file's own chapters, which it never changes. It only ever removes rows it wrote itself: markers from
 Emby's own intro detection or from other plugins stay unless you ask for ours to replace them.
 
@@ -17,15 +17,20 @@ the one the markers were detected on. Normal refreshes, library scans and restar
 ## Install
 
 When Emby's plugin catalog lists the plugin, the **Install** button on Media Preview Generator's **Intro & Credits**
-tab installs it and restarts Emby. Otherwise install it by hand. Pick the build for your Emby version: 4.9 and 4.10
+tab installs it and restarts Emby. Otherwise install it by hand. Pick the build for your Emby version: 4.9, 4.10 and 4.11
 plugins aren't interchangeable.
 
-1. Download `MediaPreviewBridge.Emby-4.10.dll` (Emby 4.10) or `MediaPreviewBridge.Emby-4.9.dll` (Emby 4.9) from the
+1. Download `MediaPreviewBridge.Emby-4.11.dll` (Emby 4.11), `MediaPreviewBridge.Emby-4.10.dll` (Emby 4.10) or
+   `MediaPreviewBridge.Emby-4.9.dll` (Emby 4.9) from the
    plugin's GitHub release (tags `emby-plugin-v…`) and rename it to `MediaPreviewBridge.Emby.dll`.
 2. Copy it into Emby's `plugins` folder (`/config/plugins` in the official container).
 3. Restart Emby.
 
 After the restart, Media Preview Generator's **Intro & Credits** tab shows the plugin as ready for that Emby server.
+
+The Bridge advertises `credits_end` only on Emby 4.11.0.14 or newer when the running server's marker enum contains
+`CreditsEnd`. Older servers and clients continue to use start-only credits. The existing marker store remains readable;
+a subsequent MPG publication of stored decisions can add the credits end without changing the detector.
 
 ## Uninstall
 
@@ -61,7 +66,7 @@ POST body:
  "CreditsStartTicks": 1000000000, "FileSize": 6421799, "Stale": false, "Stored": 3}
 ```
 
-`Replacing*Ticks` (`ReplacingIntroStartTicks`, `ReplacingIntroEndTicks`, `ReplacingCreditsStartTicks`) appear only
+`Replacing*Ticks` (`ReplacingIntroStartTicks`, `ReplacingIntroEndTicks`, `ReplacingCreditsStartTicks`, `ReplacingCreditsEndTicks`) appear only
 while a write is under way, or after Emby stopped in the middle of one: the markers of ours the item's rows showed
 before it, which can still be the rows on the item. A caller that asks which rows are the plugin's own has to count
 them as well. They go at the next POST, DELETE or item update.
@@ -81,7 +86,9 @@ them as well. They go at the next POST, DELETE or item update.
   markers, and Emby's save replaces all of the item's marker rows: our rows (including `CreditsStart`) can disappear
   until the item's next update. Media Preview Generator's read-back check sends them again.
 - Intro start and end come together or not at all, with `0 <= IntroStartTicks < IntroEndTicks`. `CreditsStartTicks`
-  is `>= 0` (Emby has no credits end). At least one of intro or credits is required: use `DELETE` to clear.
+  is `>= 0`. On a server advertising `credits_end`, an optional `CreditsEndTicks` must be greater than
+  `CreditsStartTicks`; both rows then belong to one credits marker. Legacy servers use only the start. At least one of
+  intro or credits is required: use `DELETE` to clear.
 - `FileSize` (optional, bytes) is the size of the file the markers were detected on. The plugin also stores the
   item's path. While the file on disk has a different size or the item has a different path (the file was replaced),
   the markers are stored but not shown, `Stale` is `true`, nothing is written back, and the plugin's rows are removed
@@ -102,6 +109,7 @@ them as well. They go at the next POST, DELETE or item update.
 ## Build
 
 ```bash
+dotnet build -c Release -p:EmbyAbi=4.11   # MediaBrowser.Server.Core 4.11.0.18-beta
 dotnet build -c Release -p:EmbyAbi=4.10   # MediaBrowser.Server.Core 4.10.0.24-beta2
 dotnet build -c Release -p:EmbyAbi=4.9    # MediaBrowser.Server.Core 4.9.1.90
 ```

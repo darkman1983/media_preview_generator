@@ -555,7 +555,9 @@ _EDITOR_RESULTS = {
 }
 
 
-def _editor_server_row(row: dict, *, saved: list[Any], duration_ms: int, enabled_ids: set[str], registry: Any = None) -> dict:
+def _editor_server_row(
+    row: dict, *, saved: list[Any], duration_ms: int, enabled_ids: set[str], registry: Any = None
+) -> dict:
     """One publish row in the editor's words, with what this server can't show and its per-field notes.
 
     Args:
@@ -580,10 +582,13 @@ def _editor_server_row(row: dict, *, saved: list[Any], duration_ms: int, enabled
         result = "failed"
     notes = []
     # A note describes what the server will do with the marker, so it is only true of a server that took it.
-    native = (server_type is ServerType.EMBY and registry is not None
-              and native_credits_supported(registry.get(row["server_id"])))
+    native = (
+        server_type is ServerType.EMBY
+        and registry is not None
+        and native_credits_supported(registry.get(row["server_id"]))
+    )
     if server_type is ServerType.EMBY and not native and result not in ("not_enabled", "nothing_to_publish"):
-        # D8: an edited credits END is accepted on Emby and published start-only — never silently dropped, so the
+        # On legacy Emby an edited credits END is accepted but published start-only, so the
         # editor says what Emby will do with it. `can_show` is type-level and can't carry this.
         note = credits_note(saved, duration_ms)
         if note:
@@ -689,7 +694,8 @@ def marker_item_save():
             {"error": "This file changed on disk since it was analysed; re-detect it first.", "reason": "file_changed"}
         ), 409
     server_rows = [
-        _editor_server_row(row, saved=saved, duration_ms=rec.duration_ms, enabled_ids=enabled_ids, registry=registry) for row in rows
+        _editor_server_row(row, saved=saved, duration_ms=rec.duration_ms, enabled_ids=enabled_ids, registry=registry)
+        for row in rows
     ]
     payload = {
         "canonical_path": safe,

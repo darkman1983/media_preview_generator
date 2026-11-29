@@ -87,7 +87,9 @@ def _has_rows(rows: list[dict[str, Any]], mtype: MarkerType) -> bool:
     return any(row["marker_type"] in _ROW_TYPES[mtype] for row in rows)
 
 
-def _served(rows: list[dict[str, Any]], ours: Iterable[Marker], *, native: bool = False) -> dict[MarkerType, list[tuple[int, int]]]:
+def _served(
+    rows: list[dict[str, Any]], ours: Iterable[Marker], *, native: bool = False
+) -> dict[MarkerType, list[tuple[int, int]]]:
     """Emby's chapter markers in ``compare_shown`` form.
 
     Native credits must contain a real start/end pair. Legacy credits are compared by start only.
@@ -113,20 +115,29 @@ def _served(rows: list[dict[str, Any]], ours: Iterable[Marker], *, native: bool 
 
 
 def _shows(rows: list[dict[str, Any]], markers: Sequence[Marker], mtype: MarkerType, *, native: bool = False) -> bool:
-    """Whether the item's rows of ``mtype`` are exactly ``markers`` of that type (credits by start)."""
+    """Whether the item's rows match ``markers`` (both credits boundaries on a native server)."""
     mine = [m for m in markers if m.type is mtype]
     return bool(mine) and compare_shown(mine, _served(rows, mine, native=native), others_alongside=False) is Shown.OURS
 
 
-def _stale_ours(rows: list[dict[str, Any]], wanted: list[Marker], prior: Sequence[Marker], *, native: bool = False) -> frozenset[MarkerType]:
+def _stale_ours(
+    rows: list[dict[str, Any]], wanted: list[Marker], prior: Sequence[Marker], *, native: bool = False
+) -> frozenset[MarkerType]:
     """The wanted types whose rows are still what this app left before (``prior``) instead of ``wanted``."""
     return frozenset(
-        mtype for mtype in {m.type for m in wanted} if not _shows(rows, wanted, mtype, native=native) and _shows(rows, prior, mtype)
+        mtype
+        for mtype in {m.type for m in wanted}
+        if not _shows(rows, wanted, mtype, native=native) and _shows(rows, prior, mtype)
     )
 
 
 def _kept_types(
-    rows: list[dict[str, Any]], wanted: list[Marker], keep: bool, prior: Sequence[Marker] = (), *, native: bool = False
+    rows: list[dict[str, Any]],
+    wanted: list[Marker],
+    keep: bool,
+    prior: Sequence[Marker] = (),
+    *,
+    native: bool = False,
 ) -> frozenset[MarkerType] | None:
     """The wanted types Emby shows its own rows of instead of ours, as the plugin leaves them without ``ReplaceOwn``.
 
@@ -149,7 +160,9 @@ def _kept_types(
     return frozenset(kept)
 
 
-def _embys_own_types(rows: list[dict[str, Any]], wanted: list[Marker], prior: list[Marker], *, native: bool = False) -> frozenset[MarkerType]:
+def _embys_own_types(
+    rows: list[dict[str, Any]], wanted: list[Marker], prior: list[Marker], *, native: bool = False
+) -> frozenset[MarkerType]:
     """The wanted types whose rows on the item are Emby's own, which "Keep Emby's" would leave there.
 
     Rows that are what a write would show, or what this app left before (``prior``), are ours and take nothing off
@@ -159,12 +172,14 @@ def _embys_own_types(rows: list[dict[str, Any]], wanted: list[Marker], prior: li
     return frozenset(
         m.type
         for m in wanted
-        if _has_rows(rows, m.type) and not _shows(rows, wanted, m.type, native=native) and not _shows(rows, list(prior), m.type)
+        if _has_rows(rows, m.type)
+        and not _shows(rows, wanted, m.type, native=native)
+        and not _shows(rows, list(prior), m.type)
     )
 
 
 def _stored_markers(state: dict[str, Any]) -> list[Marker]:
-    """The markers the plugin stores for an item (a credits marker gets its start as end: Emby keeps none)."""
+    """The markers the plugin stores; a legacy credits marker gets its start as end."""
     stored = []
     if state["intro_start_ticks"] is not None and state["intro_end_ticks"] is not None:
         stored.append(
@@ -186,7 +201,8 @@ def _stored_markers(state: dict[str, Any]) -> list[Marker]:
 def _replacing(state: dict[str, Any]) -> dict[str, Any]:
     """The set a write under way is replacing, in ``_stored_markers``'s shape (all None on a plugin without them)."""
     return {
-        key: state.get(f"replacing_{key}") for key in ("intro_start_ticks", "intro_end_ticks", "credits_start_ticks", "credits_end_ticks")
+        key: state.get(f"replacing_{key}")
+        for key in ("intro_start_ticks", "intro_end_ticks", "credits_start_ticks", "credits_end_ticks")
     }
 
 
@@ -511,7 +527,7 @@ class EmbyMarkerPublisher(MarkerPublisher):
             item_files: Ignored: each version is published on its own (see ``write``).
 
         Returns:
-            How Emby's markers compare with ``ours`` (credits by their start); GONE when Emby has no such item; None
+            How Emby's markers compare with ``ours`` (both boundaries when supported); GONE when Emby has no such item; None
             when they couldn't be read.
         """
         try:
@@ -533,7 +549,9 @@ class EmbyMarkerPublisher(MarkerPublisher):
                 return None
             if any(_shows(rows, _stored_markers(state), mtype) for mtype in kept_types):
                 return Shown.MISSING
-        return compare_shown(self.project(ours), _served(rows, ours, native=self._native_credits()), others_alongside=False)
+        return compare_shown(
+            self.project(ours), _served(rows, ours, native=self._native_credits()), others_alongside=False
+        )
 
     def _post(self, item_id: str, body: dict[str, int | None], *, replace_own: bool) -> dict[str, Any]:
         """POST ``body``; raises on an error answer, and (after removing it again) on a Stale one."""

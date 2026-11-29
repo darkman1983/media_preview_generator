@@ -1,4 +1,5 @@
 """Native and legacy Emby credits contract."""
+
 from media_preview_generator.markers.models import Marker, MarkerType
 from media_preview_generator.markers.publishers.emby import (
     _post_body,

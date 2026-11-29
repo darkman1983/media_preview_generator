@@ -738,7 +738,7 @@ def _plan(
     kept = would_keep - locked
     note = kept_note(kept, wanted, vendor, not_decided=left_to_server)
     override = lock_overrides_note(would_keep & locked, vendor)
-    # Emby's credits skip runs to the end of the file, past a scene after credits that end earlier.
+    # Legacy Emby skips to the end of the file, past a scene after credits that end earlier.
     shown_note = (
         credits_note([m for m in wanted if m.type not in kept], duration_ms) if server_type is ServerType.EMBY and not native_credits else ""
     )
@@ -762,9 +762,7 @@ def _plan(
     # Compared within _SAME_TOLERANCE_MS where a job compares Plex's rows exactly: a Plex marker within a second of
     # ours reads "Up to date" here while the job counts it as Plex's. Plex's own detection doesn't land that close.
     reason = with_sentence(with_kept_note(with_kept_note("", note), shown_note), override)
-    missing_native_end = native_credits and any(
-        c["type"] == "credits" and c["end_ms"] is None for c in shown
-    )
+    missing_native_end = native_credits and any(c["type"] == "credits" and c["end_ms"] is None for c in shown)
     if not missing_native_end and _same(shown, expected, duration_ms, server_type):
         return (f"keeps_{server_type.value}" if note else "up_to_date"), reason
     return ("will_replace" if shown else "will_add"), reason
