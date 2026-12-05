@@ -456,19 +456,22 @@ def marker_item_redetect():
     return jsonify({"job_id": submit_redetect(safe)}), 202
 
 
-def _marker_dict(marker: Any, locked_at: str | None = None) -> dict:
+def _span_dict(marker: Any, locked_at: str | None = None) -> dict:
     return {
-        "type": marker.type.value,
         "start_ms": marker.start_ms,
         "end_ms": marker.end_ms,
+        "decided_by": list(marker.decided_by),
         "locked": marker.locked,
         "locked_at": locked_at,
     }
 
 
-def _stored_markers(store: Any, file_id: int) -> dict[str, dict]:
+def _stored_markers(store: Any, file_id: int) -> dict[str, list[dict]]:
     dates = store.locked_at(file_id)
-    return {m.type.value: _marker_dict(m, dates.get(m.type)) for m in store.get_markers(file_id).values()}
+    return {
+        mtype.value: [_span_dict(span, dates.get(mtype)) for span in spans]
+        for mtype, spans in store.get_markers(file_id).items()
+    }
 
 
 def _marker_types(raw: object) -> tuple[list[Any] | None, str]:
@@ -494,22 +497,18 @@ def _user_markers(raw: object, duration_ms: int) -> tuple[list[Any] | None, str]
     catch a source that is wrong, and a user marking a 2 s intro is not wrong — the editor warns, it doesn't refuse.
     """
     from ...markers.decide import EOF_CLAMP_MS
-    from ...markers.models import Marker, MarkerType, Source
+    from ...markers.models import Marker, MarkerType, Source, spans_problem
 
     names = [t.value for t in MarkerType]
     if not isinstance(raw, list) or not raw:
         return None, "markers must be a non-empty list of {type, start_ms, end_ms}"
     out: list[Any] = []
-    seen: set[str] = set()
     for entry in raw:
         if not isinstance(entry, dict):
             return None, "markers must be a non-empty list of {type, start_ms, end_ms}"
         mtype = entry.get("type")
         if mtype not in names:
             return None, f"type must be one of {', '.join(names)}"
-        if mtype in seen:
-            return None, f"markers has {mtype} twice"
-        seen.add(mtype)
         start = entry.get("start_ms")
         if isinstance(start, bool) or not isinstance(start, int):
             return None, f"{mtype}: start_ms must be a whole number of milliseconds"
@@ -526,6 +525,10 @@ def _user_markers(raw: object, duration_ms: int) -> tuple[list[Any] | None, str]
         if end <= start:
             return None, f"{mtype}: the marker has to end after it starts"
         out.append(Marker(MarkerType(mtype), start, end, (Source.USER.value,)))
+    for mtype in MarkerType:
+        problem = spans_problem(mtype, [m for m in out if m.type is mtype])
+        if problem:
+            return None, f"Couldn't save the markers: {problem}"
     return out, ""
 
 
@@ -564,7 +567,9 @@ _EDITOR_RESULTS = {
 }
 
 
-def _editor_server_row(row: dict, *, saved: list[Any], duration_ms: int, enabled_ids: set[str]) -> dict:
+def _editor_server_row(
+    row: dict, *, saved: list[Any], duration_ms: int, enabled_ids: set[str], registry: Any = None
+) -> dict:
     """One publish row in the editor's words, with what this server can't show and its per-field notes.
 
     Args:
@@ -576,7 +581,7 @@ def _editor_server_row(row: dict, *, saved: list[Any], duration_ms: int, enabled
     from ...markers.inspect import CAN_SHOW
     from ...markers.models import MarkerType
     from ...markers.outcomes import REPLACED_OWN, ServerStatus
-    from ...markers.publishers.emby import credits_note
+    from ...markers.publishers.emby import credits_note, native_credits_supported
     from ...servers.base import ServerType
 
     server_type = ServerType(row["server_type"])
@@ -589,10 +594,15 @@ def _editor_server_row(row: dict, *, saved: list[Any], duration_ms: int, enabled
         result = "failed"
     notes = []
     # A note describes what the server will do with the marker, so it is only true of a server that took it.
+    native = (
+        server_type is ServerType.EMBY
+        and registry is not None
+        and native_credits_supported(registry.get(row["server_id"]))
+    )
     if server_type is ServerType.EMBY and result not in ("not_enabled", "nothing_to_publish"):
-        # D8: an edited credits END is accepted on Emby and published start-only — never silently dropped, so the
-        # editor says what Emby will do with it. `can_show` is type-level and can't carry this.
-        note = credits_note(saved, duration_ms)
+        # On legacy Emby an edited credits END is accepted but published start-only, and Emby shows one credits span,
+        # so the editor says what Emby will do with it. `can_show` is type-level and can't carry this.
+        note = credits_note(saved, duration_ms, native=native)
         if note:
             notes.append({"type": MarkerType.CREDITS.value, "field": "end", "note": note})
     return {
@@ -616,7 +626,7 @@ def marker_item_save():
     """Save the user's own markers for one file, lock them, and publish to every owner inside this request.
 
     Body: ``path`` (or ``server_id`` + ``item_id``, and optionally ``version_file``), plus ``markers``: a list of
-    ``{"type", "start_ms", "end_ms"}``, one entry per type, ``end_ms`` null or missing meaning "runs to the end of the
+    ``{"type", "start_ms", "end_ms"}``, several entries of one type where the type allows (credits), ``end_ms`` null or missing meaning "runs to the end of the
     file". Saving is locking — there is no adjusted-but-unlocked state — and the save lands before any
     server is contacted, so a server that fails can't lose the edit.
 
@@ -688,7 +698,8 @@ def marker_item_save():
     except FileChangedError:
         return jsonify({"error": FILE_CHANGED_SINCE_CHECK, "reason": "file_changed"}), 409
     server_rows = [
-        _editor_server_row(row, saved=saved, duration_ms=rec.duration_ms, enabled_ids=enabled_ids) for row in rows
+        _editor_server_row(row, saved=saved, duration_ms=rec.duration_ms, enabled_ids=enabled_ids, registry=registry)
+        for row in rows
     ]
     payload = {
         "canonical_path": safe,
