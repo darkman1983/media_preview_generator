@@ -173,6 +173,14 @@ class RunNotes:
         dropped: Each ``(Source.SERVER_MARKERS, server_id)`` whose stored answer this run cleared without asking the
             server (``_drop_older_reader_answer``): its line says "dropped now", never "asked now" -- the server was
             never contacted.
+        published_first: Whether the checking thread published the file's decided markers before a worker's credit-text
+            read (``pipeline._publish_before_reading``), so the worker's result line says whether the read changed them.
+        sent_early: The servers (ids) the checking thread's early publish wrote to; their final row stays "written".
+        early_rows: The rows of what the early publish wrote, the file's result when its worker stage ends without
+            reading it.
+        early_decided: The decided markers per type at the early publish; a final row of a failed re-check is kept as
+            written only while the read changed none of them.
+        early_summary: The file's summary at the early publish.
         logged: Whether the file's lines were written.
         held: ``(text, level)`` lines of the checking thread's stage not written yet: a file that ends with nothing new
             to send drops them (like an unchanged preview, which logs nothing), anything else writes them in order.
@@ -193,6 +201,11 @@ class RunNotes:
     cpu_rerun: bool = False
     sent_before: dict[str, tuple[Marker, ...] | None] = field(default_factory=dict)
     start_logged: bool = False
+    published_first: bool = False
+    sent_early: set[str] = field(default_factory=set)
+    early_rows: list[dict] = field(default_factory=list)
+    early_decided: dict = field(default_factory=dict)
+    early_summary: str = ""
     logged_sources: set[tuple[Source, str]] = field(default_factory=set)
     dropped: set[tuple[Source, str]] = field(default_factory=set)
     logged: bool = False
@@ -313,6 +326,11 @@ TIME_RANGE_DASH = "–"  # prose-ok: time ranges in marker lines are asserted by
 
 def _span(start_ms: int, end_ms: int | None) -> str:
     return f"{clock(start_ms)}{TIME_RANGE_DASH}{clock(end_ms)}" if end_ms is not None else f"from {clock(start_ms)}"
+
+
+def _spans(markers: Iterable[Marker]) -> str:
+    """Every span of a type's answer, in order, joined by commas."""
+    return ", ".join(_span(m.start_ms, m.end_ms) for m in markers)
 
 
 def _typed_span(mtype: MarkerType, start_ms: int, end_ms: int | None) -> str:
@@ -562,11 +580,12 @@ def type_phrase(decision: TypeDecision, chapters: Mapping[MarkerType, Mapping[in
     """
     mtype = decision.type.value
     names_by_type = chapters or {}
-    if decision.status is DecisionStatus.DECIDED and decision.marker is not None:
-        marker = decision.marker
+    if decision.status is DecisionStatus.DECIDED and decision.markers:
+        marker = decision.markers[0]
+        decided_by = tuple(dict.fromkeys(source for m in decision.markers for source in m.decided_by))
         chapter = _chapter_of(names_by_type, decision.type, marker.start_ms)
-        names = _names(marker.decided_by, chapter)
-        span = f"{mtype} {_span(marker.start_ms, marker.end_ms)}"
+        names = _names(decided_by, chapter)
+        span = f"{mtype} {_spans(decision.markers)}"
         # The chapter a rule moved or overruled no longer starts where the marker does: named when it is the only one.
         overruled = _chapter_of(names_by_type, decision.type, None)
         overruled = f'the "{overruled}" chapter' if overruled else "the chapters"
@@ -578,7 +597,7 @@ def type_phrase(decision: TypeDecision, chapters: Mapping[MarkerType, Mapping[in
             core = f"{span} ({_and(names)} agree)"
         elif names == [CARRIED_OVER_LABEL]:
             core = f"{span} (from {CARRIED_OVER_LABEL})"
-        elif tuple(marker.decided_by) == (Source.CHAPTERS.value,):
+        elif decided_by == (Source.CHAPTERS.value,):
             core = f"{span}, from {names[0] if chapter else 'the chapters'}"
         else:
             core = f"{span} ({names[0] if names else decision.reason})"
@@ -606,8 +625,7 @@ def _shown(decisions: Mapping[MarkerType, TypeDecision], types: Collection[Marke
     return [
         decisions[mtype]
         for mtype in MarkerType
-        if mtype in decisions
-        and (mtype in types or ((marker := decisions[mtype].marker) is not None and marker.locked))
+        if mtype in decisions and (mtype in types or any(marker.locked for marker in decisions[mtype].markers))
     ]
 
 
@@ -656,8 +674,13 @@ def _kept_phrase(result: ServerResult, name: str) -> str:
     return text
 
 
-def _by_type(markers: tuple[Marker, ...] | None) -> dict[MarkerType, Marker] | None:
-    return None if markers is None else {m.type: m for m in markers}
+def _by_type(markers: Iterable[Marker] | None) -> dict[MarkerType, tuple[Marker, ...]] | None:
+    if markers is None:
+        return None
+    grouped: dict[MarkerType, list[Marker]] = {}
+    for m in markers:
+        grouped.setdefault(m.type, []).append(m)
+    return {mtype: tuple(spans) for mtype, spans in grouped.items()}
 
 
 def _written_phrase(result: ServerResult, name: str) -> str:
@@ -671,7 +694,7 @@ def _written_phrase(result: ServerResult, name: str) -> str:
     match it is this type's first send, "added … (same as …'s own)", not "unchanged"), else None when neither is
     known.
     """
-    new_by_type = {m.type: m for m in result.ours}
+    new_by_type = _by_type(result.ours) or {}
     if not new_by_type and not result.kept:
         return "Cleared this app's markers"
     had_by_type = _by_type(result.had)
@@ -691,16 +714,16 @@ def _written_phrase(result: ServerResult, name: str) -> str:
         new = new_by_type.get(mtype)
         had = (had_by_type or {}).get(mtype)
         if new is not None and had is not None:
-            if (had.start_ms, had.end_ms) != (new.start_ms, new.end_ms):
-                replaced.append(f"{mtype.value} {_span(had.start_ms, had.end_ms)} → {_span(new.start_ms, new.end_ms)}")
+            if [(m.start_ms, m.end_ms) for m in had] != [(m.start_ms, m.end_ms) for m in new]:
+                replaced.append(f"{mtype.value} {_spans(had)} → {_spans(new)}")
             elif result.had_is_ours:
-                unchanged.append(f"{mtype.value} {_span(new.start_ms, new.end_ms)}")
+                unchanged.append(f"{mtype.value} {_spans(new)}")
             else:
                 # The span matches only because it's the server's own markers, never ours before now (decided from
                 # them, say): this is the type's first send, not a write that changed nothing.
-                added_same.append(f"{mtype.value} {_span(new.start_ms, new.end_ms)}")
+                added_same.append(f"{mtype.value} {_spans(new)}")
         elif new is not None:
-            entry = f"{mtype.value} {_span(new.start_ms, new.end_ms)}"
+            entry = f"{mtype.value} {_spans(new)}"
             (unread if had_by_type is None else added).append(entry)
         elif result.had_is_ours:
             removed.append(mtype.value)
@@ -860,11 +883,9 @@ def _already_decided(
         and t in decisions
         and (answers is None or t in answers)
         and decisions[t].status is DecisionStatus.DECIDED
-        and decisions[t].marker is not None
+        and decisions[t].markers
     ]
-    names = [
-        _chapter_of(chapters, d.type, cast(Marker, d.marker).start_ms) for d in decided if d.reason == _CHAPTER_RULE
-    ]
+    names = [_chapter_of(chapters, d.type, d.markers[0].start_ms) for d in decided if d.reason == _CHAPTER_RULE]
     if decided and len(names) == len(decided) and all(names):
         if len(names) == 1:
             return f"{verb} (a chapter named {names[0]} is used as-is)"
@@ -957,6 +978,31 @@ def reading_line(source: Source, *, on_gpu: bool, device: str = "", node: str = 
         return f"Reading {_READING_LABEL[source]} on {node}…"
     where = f"GPU ({device})" if on_gpu and device else ("GPU" if on_gpu else "CPU")
     return f"Reading {_READING_LABEL[source]} on the {where}…"
+
+
+def published_first_line() -> str:
+    """The line after a file's markers were sent before its credit-text read.
+
+    Returns:
+        ``Credit text: reading the credits next; the markers above stay unless they change``.
+    """
+    return "Credit text: reading the credits next; the markers above stay unless they change"
+
+
+def read_corrected_line(*, updated: bool, sections: int) -> str:
+    """The line after a credit-text read of a file whose markers were already sent.
+
+    Args:
+        updated: Whether the read changed what was sent.
+        sections: How many credits sections the file's decided markers have now.
+
+    Returns:
+        E.g. ``Credit text: found 2 credits sections, markers updated`` or ``Credit text: no change``.
+    """
+    if not updated:
+        return "Credit text: no change"
+    found = f"found {sections} credits sections, " if sections > 1 else ""
+    return f"Credit text: {found}markers updated"
 
 
 def gpu_failure_line(source: Source, reason: str, ffmpeg_lines: Iterable[str]) -> str:

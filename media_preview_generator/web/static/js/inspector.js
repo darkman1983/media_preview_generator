@@ -52,6 +52,11 @@
     const MARKERS_JOB = 'intro_credits';
     const ADD_HEAD_MS = 30000;
     const ADD_TAIL_MS = 60000;
+    // A new credits section starts this long after the last one ends and runs this long. MAX_CREDITS_SECTIONS is the
+    // server's cap (markers.models.MAX_CREDITS_SPANS): change both together.
+    const NEW_SECTION_GAP_MS = 10000;
+    const NEW_SECTION_MS = 30000;
+    const MAX_CREDITS_SECTIONS = 8;
     const ATTENTION_PLANS = ['unknown', 'will_add', 'will_replace', 'will_remove'];
 
     // Timeline geometry, in pixels: a tile every PITCH, lanes under the frames on the same scale.
@@ -798,9 +803,29 @@
         return ((state.item && state.item.decisions) || {})[type] || {};
     }
 
-    function decided(type) {
+    // Every span of a decided type, in start order (a type has one span except credits, which can have several).
+    function spans(type) {
         const d = decision(type);
-        return d.status === 'decided' && d.marker ? d.marker : null;
+        return d.status === 'decided' && Array.isArray(d.markers) ? d.markers : [];
+    }
+
+    // The first span: what the single-time views show and the editor edits.
+    function decided(type) {
+        return spans(type)[0] || null;
+    }
+
+    function rangesText(type, dur) {
+        return spans(type).map(function (m) { return rangeText(m, dur); }).join(', ');
+    }
+
+    // The key a span's band, edge lines and chip share on the timeline: the type for its first span.
+    function spanKey(type, i) {
+        return i ? `${type}-${i}` : type;
+    }
+
+    // The span of a type whose start is nearest to a time.
+    function spanNear(type, start) {
+        return spans(type).slice().sort(function (a, b) { return Math.abs(a.start_ms - start) - Math.abs(b.start_ms - start); })[0] || null;
     }
 
     function decidedTypes() {
@@ -869,7 +894,7 @@
         const dur = duration();
         const wanted = decidedTypes().filter(function (t) { return (s.can_show || []).indexOf(t) !== -1; });
         if (wanted.length && s.plan === 'will_add') {
-            return `Nothing yet · the next job adds ${joinWith(wanted.map(function (t) { return `${TYPE_WORDS[t]} ${rangeText(decided(t), dur)}`; }), 'and')}`;
+            return `Nothing yet · the next job adds ${joinWith(wanted.map(function (t) { return `${TYPE_WORDS[t]} ${rangesText(t, dur)}`; }), 'and')}`;
         }
         return 'Nothing yet';
     }
@@ -1089,10 +1114,12 @@
     async function lockNow() {
         const dur = duration();
         const types = lockableTypes();
-        const markers = types.map(function (t) {
-            const m = decided(t);
-            const runsToEnd = TO_END_TYPES.indexOf(t) !== -1 && toEnd(m, dur);
-            return { type: t, start_ms: m.start_ms, end_ms: runsToEnd ? null : segmentEnd(m, dur) };
+        const markers = [];
+        types.forEach(function (t) {
+            spans(t).forEach(function (m) {
+                const runsToEnd = TO_END_TYPES.indexOf(t) !== -1 && toEnd(m, dur);
+                markers.push({ type: t, start_ms: m.start_ms, end_ms: runsToEnd ? null : segmentEnd(m, dur) });
+            });
         });
         const path = state.path;
         state.locking = true;
@@ -1127,7 +1154,7 @@
         const types = lockableTypes();
         const dur = duration();
         const names = receivers(types);
-        const listed = types.map(function (t) { return `${TYPE_LABELS[t]} ${rangeText(decided(t), dur)}`; }).join(' · ');
+        const listed = types.map(function (t) { return `${TYPE_LABELS[t]} ${rangesText(t, dur)}`; }).join(' · ');
         const to = names.length ? joinWith(names, 'and') : 'your servers';
         const yes = button(`Lock and send to ${to}`, 'btn insp-btn-primary', lockNow);
         yes.id = 'inspLockConfirm';
@@ -1350,12 +1377,15 @@
         const dur = duration();
         const lines = el('div', 'insp-stat-lines');
         types.forEach(function (t) {
-            const m = decided(t);
             const line = el('div');
             line.dataset.type = t;
-            line.append(`${TYPE_LABELS[t]} `, timeSpan(t, m.start_ms));
-            if (toEnd(m, dur)) line.append(' → end');
-            else line.append('-', timeSpan(t, segmentEnd(m, dur)));
+            line.append(`${TYPE_LABELS[t]} `);
+            spans(t).forEach(function (m, i) {
+                if (i) line.append(', ');
+                line.append(timeSpan(t, m.start_ms));
+                if (toEnd(m, dur)) line.append(' → end');
+                else line.append('-', timeSpan(t, segmentEnd(m, dur)));
+            });
             lines.appendChild(line);
         });
         const locked = lockedTypes();
@@ -1365,9 +1395,11 @@
         } else {
             const names = [];
             types.filter(function (t) { return locked.indexOf(t) === -1; }).forEach(function (t) {
-                (decided(t).decided_by || []).forEach(function (s) {
-                    const name = (SOURCES[s] || [s])[0];
-                    if (names.indexOf(name) === -1) names.push(name);
+                spans(t).forEach(function (m) {
+                    (m.decided_by || []).forEach(function (s) {
+                        const name = (SOURCES[s] || [s])[0];
+                        if (names.indexOf(name) === -1) names.push(name);
+                    });
                 });
             });
             sub = names.length ? `From ${joinWith(names, 'and')}` : '';
@@ -1464,7 +1496,7 @@
             p: p ? [p.path, p.kind, p.frame_count, p.interval_ms, p.server_id] : null,
             item: !!state.item,
             checked: isChecked(),
-            d: TYPES.map(function (t) { const m = decided(t); return m ? [m.start_ms, m.end_ms] : null; }),
+            d: TYPES.map(function (t) { const m = decided(t); return m ? spans(t).map(function (x) { return [x.start_ms, x.end_ms]; }) : null; }),
             s: servers().map(function (s) { return [s.server_id, s.server_name, s.error, s.markers_enabled, s.plan, s.can_show, s.current]; }),
         });
     }
@@ -1500,10 +1532,12 @@
         } else if (!decidedTypes().length) {
             lane.note = { text: 'Nothing found', cls: 'is-muted' };
         } else {
-            lane.bands = decidedTypes().map(function (t) {
-                const m = decided(t);
-                const text = `${TYPE_LABELS[t]} ${rangeText(m, dur)}`;
-                return { start: m.start_ms, end: segmentEnd(m, dur), text: text, aria: `Found by this app: ${text}`, cls: `is-ours is-${tone(t)}`, key: t };
+            lane.bands = [];
+            decidedTypes().forEach(function (t) {
+                spans(t).forEach(function (m, i) {
+                    const text = `${TYPE_LABELS[t]} ${rangeText(m, dur)}`;
+                    lane.bands.push({ start: m.start_ms, end: segmentEnd(m, dur), text: text, aria: `Found by this app: ${text}`, cls: `is-ours is-${tone(t)}`, key: spanKey(t, i) });
+                });
             });
         }
         return lane;
@@ -1541,10 +1575,12 @@
         const lines = [];
         if (isChecked()) {
             decidedTypes().forEach(function (t) {
-                const m = decided(t);
-                const cls = `is-ours is-${tone(t)}`;
-                lines.push({ t: m.start_ms, label: `${TYPE_LABELS[t]} start · ${clock(m.start_ms)}`, cls: cls, key: t });
-                if (!toEnd(m, dur)) lines.push({ t: m.end_ms, label: `${TYPE_LABELS[t]} end · ${clock(m.end_ms)}`, cls: cls, key: t });
+                spans(t).forEach(function (m, i) {
+                    const cls = `is-ours is-${tone(t)}`;
+                    const key = spanKey(t, i);
+                    lines.push({ t: m.start_ms, label: `${TYPE_LABELS[t]} start · ${clock(m.start_ms)}`, cls: cls, key: key });
+                    if (!toEnd(m, dur)) lines.push({ t: m.end_ms, label: `${TYPE_LABELS[t]} end · ${clock(m.end_ms)}`, cls: cls, key: key });
+                });
             });
         }
         const ours = lines.slice();
@@ -1568,8 +1604,12 @@
                     chips.push({ disabled: true, label: `No ${TYPE_WORDS[t]}`, dot: tone(t), title: `No ${TYPE_WORDS[t]} in this ${fileWord()}` });
                 }
             });
-            decidedTypes().slice().sort(function (a, b) { return decided(a).start_ms - decided(b).start_ms; }).forEach(function (t) {
-                chips.push({ key: t, label: TYPE_LABELS[t], time: decided(t).start_ms, dot: tone(t) });
+            const found = [];
+            decidedTypes().forEach(function (t) {
+                spans(t).forEach(function (m, i) { found.push({ key: spanKey(t, i), type: t, start: m.start_ms }); });
+            });
+            found.sort(function (a, b) { return a.start - b.start; }).forEach(function (x) {
+                chips.push({ key: x.key, label: TYPE_LABELS[x.type], time: x.start, dot: tone(x.type) });
             });
         }
         ownMarkers().forEach(function (x) {
@@ -1588,7 +1628,7 @@
         if (state.bifOnly || !state.item) return ['', ''];
         const dur = duration();
         if (isChecked()) {
-            const type = decidedTypes().find(function (ty) { const m = decided(ty); return t >= m.start_ms && t < segmentEnd(m, dur); });
+            const type = decidedTypes().find(function (ty) { return spans(ty).some(function (m) { return t >= m.start_ms && t < segmentEnd(m, dur); }); });
             if (type) return [oursTag(type, t, dur), 'is-' + tone(type)];
         }
         const own = ownTagAt(t, dur);
@@ -1725,11 +1765,12 @@
         bar.appendChild(thumbs);
         if (!numbered && isChecked()) {
             decidedTypes().forEach(function (t) {
-                const m = decided(t);
-                const band = el('span', 'insp-ov-band is-' + tone(t));
-                band.style.left = `${pct(m.start_ms, dur)}%`;
-                band.style.width = `${Math.max(0.3, pct(segmentEnd(m, dur), dur) - pct(m.start_ms, dur))}%`;
-                bar.appendChild(band);
+                spans(t).forEach(function (m) {
+                    const band = el('span', 'insp-ov-band is-' + tone(t));
+                    band.style.left = `${pct(m.start_ms, dur)}%`;
+                    band.style.width = `${Math.max(0.3, pct(segmentEnd(m, dur), dur) - pct(m.start_ms, dur))}%`;
+                    bar.appendChild(band);
+                });
             });
         }
         const box = el('span', 'insp-ov-box');
@@ -2298,7 +2339,13 @@
 
     function seasonCell(ep, type) {
         const d = ep[type] || {};
-        if (d.status === 'decided' && d.marker) return el('div', `insp-mono insp-season-time insp-t-${tone(type)}`, rangeText(d.marker, ep.duration_ms));
+        if (d.status === 'decided' && (d.markers || []).length) {
+            const cell = el('div', 'insp-season-time');
+            d.markers.forEach(function (m) {
+                cell.appendChild(el('div', `insp-mono insp-t-${tone(type)}`, rangeText(m, ep.duration_ms)));
+            });
+            return cell;
+        }
         const cell = el('div', 'insp-season-time insp-state-muted', '—');
         if (d.reason) cell.title = d.reason;
         return cell;
@@ -2315,13 +2362,14 @@
         lane.appendChild(track);
         ['intro', 'credits'].forEach(function (t) {
             const d = ep[t] || {};
-            if (d.status !== 'decided' || !d.marker) return;
-            const m = d.marker;
-            const bar = el('div', 'insp-bar insp-bar-' + t);
-            bar.style.left = `${pct(m.start_ms, scale)}%`;
-            bar.style.width = `${Math.max(0.4, pct(segmentEnd(m, ep.duration_ms) - m.start_ms, scale))}%`;
-            bar.title = `${TYPE_LABELS[t]} ${rangeText(m, ep.duration_ms)}`;
-            lane.appendChild(bar);
+            if (d.status !== 'decided') return;
+            (d.markers || []).forEach(function (m) {
+                const bar = el('div', 'insp-bar insp-bar-' + t);
+                bar.style.left = `${pct(m.start_ms, scale)}%`;
+                bar.style.width = `${Math.max(0.4, pct(segmentEnd(m, ep.duration_ms) - m.start_ms, scale))}%`;
+                bar.title = `${TYPE_LABELS[t]} ${rangeText(m, ep.duration_ms)}`;
+                lane.appendChild(bar);
+            });
         });
         return lane;
     }
@@ -2345,7 +2393,7 @@
         } else if (!decidedAny) {
             chips.appendChild(el('span', 'insp-mini-chip is-muted', 'Nothing found'));
         }
-        if (['intro', 'credits'].some(function (t) { return ep[t] && ep[t].marker && ep[t].marker.locked; })) {
+        if (['intro', 'credits'].some(function (t) { return ep[t] && (ep[t].markers || []).some(function (m) { return m.locked; }); })) {
             const lock = el('span', 'insp-mini-chip is-locked');
             lock.append(icon('lock-fill'), document.createTextNode('Locked by you'));
             chips.appendChild(lock);
@@ -2618,14 +2666,29 @@
         const model = {};
         decidedTypes().filter(function (t) { return enabledOwners(t).length > 0; }).forEach(function (t) {
             const m = decided(t);
-            model[t] = { start: m.start_ms, end: segmentEnd(m, dur), toEnd: TO_END_TYPES.indexOf(t) !== -1 && toEnd(m, dur), changed: false };
+            if (t === 'credits') {
+                model[t] = {
+                    sections: spans(t).map(function (x) { return { start: x.start_ms, end: segmentEnd(x, dur), toEnd: toEnd(x, dur) }; }),
+                    sel: 0,
+                    changed: false,
+                };
+                return;
+            }
+            // The spans after the first are shown as they are and sent back untouched: this editor changes the first.
+            model[t] = {
+                start: m.start_ms,
+                end: segmentEnd(m, dur),
+                toEnd: TO_END_TYPES.indexOf(t) !== -1 && toEnd(m, dur),
+                changed: false,
+                rest: spans(t).slice(1).map(function (x) { return { start_ms: x.start_ms, end_ms: x.end_ms }; }),
+            };
         });
         state.adjust = { model: model, saving: false, error: '' };
         state.confirmLock = false;
         state.confirmUnlock = false;
         render();
         const first = adjustTypes()[0];
-        if (first && timeline) timeline.goTo(model[first].start, first, true);
+        if (first && timeline) timeline.goTo(spanOf(first).start, first, true);
         const panel = $('inspAdjustPanel');
         if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
@@ -2635,13 +2698,19 @@
         render();
     }
 
-    function setEdge(type, edge, ms) {
-        const dur = duration();
+    // The span the editor's frame strips edit: the type's own, or the selected credits section.
+    function spanOf(type) {
         const m = state.adjust.model[type];
+        return m.sections ? m.sections[m.sel] : m;
+    }
+
+    function setEdge(type, edge, ms, span) {
+        const dur = duration();
+        const m = span || spanOf(type);
         const value = Math.max(0, Math.min(dur, edgeRounded(ms)));
         if (edge === 'start') m.start = value;
         else m.end = value;
-        m.changed = true;
+        state.adjust.model[type].changed = true;
         state.adjust.error = '';
         render();
     }
@@ -2664,8 +2733,36 @@
         return out;
     }
 
+    // A start or end time field. ``onSet`` gets the milliseconds when the text is a valid time.
+    function timeField(edge, value, ariaLabel, onSet, invalid) {
+        const label = el('label', 'insp-adjust-input');
+        label.append(edge === 'start' ? 'Start time' : 'End time');
+        const input = el('input', 'insp-mono' + (invalid ? ' is-invalid' : ''));
+        input.type = 'text';
+        input.value = clock(value);
+        input.setAttribute('aria-label', ariaLabel);
+        label.appendChild(input);
+        const apply = function () {
+            const ms = parseClock(input.value);
+            if (ms === null) {
+                input.classList.add('is-invalid');
+                input.title = 'Use m:ss, like 1:23.';
+                return;
+            }
+            if (ms !== value) onSet(ms);
+        };
+        input.addEventListener('change', apply);
+        input.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                apply();
+            }
+        });
+        return label;
+    }
+
     function edgeRow(type, edge) {
-        const m = state.adjust.model[type];
+        const m = spanOf(type);
         const value = edge === 'start' ? m.start : m.end;
         const word = TYPE_WORDS[type];
         const row = el('div', 'insp-adjust-edge');
@@ -2682,29 +2779,7 @@
             lines: lines,
         }));
         const field = el('div', 'insp-adjust-field');
-        const label = el('label', 'insp-adjust-input');
-        label.append(edge === 'start' ? 'Start time' : 'End time');
-        const input = el('input', 'insp-mono');
-        input.type = 'text';
-        input.value = clock(value);
-        input.setAttribute('aria-label', `${TYPE_LABELS[type]} ${edge} time`);
-        label.appendChild(input);
-        const apply = function () {
-            const ms = parseClock(input.value);
-            if (ms === null) {
-                input.classList.add('is-invalid');
-                input.title = 'Use m:ss, like 1:23.';
-                return;
-            }
-            if (ms !== value) setEdge(type, edge, ms);
-        };
-        input.addEventListener('change', apply);
-        input.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                apply();
-            }
-        });
+        const label = timeField(edge, value, `${TYPE_LABELS[type]} ${edge} time`, function (ms) { setEdge(type, edge, ms); });
         const nudge = el('div', 'insp-nudge');
         const earlier = button('‹ 1s', 'insp-nudge-btn', function () { setEdge(type, edge, value - 1000); });
         earlier.setAttribute('aria-label', `Move the ${word} ${edge} one second earlier`);
@@ -2716,36 +2791,142 @@
         return row;
     }
 
+    function toEndSwitch(type, span, dur) {
+        const sw = el('label', 'insp-toend');
+        const input = el('input');
+        input.type = 'checkbox';
+        input.id = `inspToEnd-${type}`;
+        input.checked = span.toEnd;
+        input.addEventListener('change', function () {
+            span.toEnd = input.checked;
+            if (!span.toEnd && span.end >= dur - END_OF_FILE_MS) span.end = Math.max(span.start + 1000, dur - 10000);
+            state.adjust.model[type].changed = true;
+            render();
+        });
+        sw.append(input, `Runs to the end of the file (${clock(dur)})`);
+        return sw;
+    }
+
+    function startsLine(type) {
+        const starts = el('div', 'insp-adjust-line');
+        starts.append(el('div', 'insp-adjust-label', 'Starts'), edgeRow(type, 'start'));
+        return starts;
+    }
+
+    // ``sw`` is the end-of-file switch shown above the end strip, or null when the type has none there.
+    function endsLine(type, span, sw) {
+        const ends = el('div', 'insp-adjust-line');
+        const endBody = el('div', 'insp-adjust-ends');
+        if (sw) endBody.appendChild(sw);
+        if (!span.toEnd) endBody.appendChild(edgeRow(type, 'end'));
+        ends.append(el('div', 'insp-adjust-label', 'Ends'), endBody);
+        return ends;
+    }
+
+    // Indexes of the sections that overlap another (touching is fine, as on the server).
+    function overlappingSections(sections) {
+        const dur = duration();
+        const sorted = sections.map(function (s, i) { return { s: s, i: i }; })
+            .sort(function (a, b) { return a.s.start - b.s.start; });
+        const bad = new Set();
+        for (let k = 1; k < sorted.length; k++) {
+            const before = sorted[k - 1].s;
+            if (sorted[k].s.start < (before.toEnd ? dur : before.end)) {
+                bad.add(sorted[k - 1].i);
+                bad.add(sorted[k].i);
+            }
+        }
+        return bad;
+    }
+
+    function selectSection(i) {
+        state.adjust.model.credits.sel = i;
+        render();
+    }
+
+    function removeSection(i) {
+        const m = state.adjust.model.credits;
+        m.sections.splice(i, 1);
+        if (i < m.sel) m.sel -= 1;
+        m.sel = Math.min(m.sel, m.sections.length - 1);
+        m.changed = true;
+        state.adjust.error = '';
+        render();
+    }
+
+    function addSection() {
+        const dur = duration();
+        const m = state.adjust.model.credits;
+        const last = m.sections[m.sections.length - 1];
+        const start = Math.min(dur, edgeRounded((last.toEnd ? dur : last.end) + NEW_SECTION_GAP_MS));
+        m.sections.push({ start: start, end: Math.min(dur, start + NEW_SECTION_MS), toEnd: false });
+        m.sel = m.sections.length - 1;
+        m.changed = true;
+        state.adjust.error = '';
+        render();
+    }
+
+    function sectionRow(i, dur, overlaps) {
+        const m = state.adjust.model.credits;
+        const s = m.sections[i];
+        const row = el('div', 'insp-sec' + (i === m.sel ? ' is-selected' : ''));
+        row.dataset.section = String(i + 1);
+        const top = el('div', 'insp-sec-head');
+        const name = button(`Section ${i + 1}`, 'insp-sec-name', function () { selectSection(i); });
+        name.setAttribute('aria-pressed', String(i === m.sel));
+        top.appendChild(name);
+        const bad = overlaps.has(i);
+        const set = function (edge) { return function (ms) { m.sel = i; setEdge('credits', edge, ms, s); }; };
+        top.appendChild(timeField('start', s.start, `Credits section ${i + 1} start time`, set('start'), bad));
+        if (!s.toEnd) top.appendChild(timeField('end', s.end, `Credits section ${i + 1} end time`, set('end'), bad));
+        if (i === m.sections.length - 1) top.appendChild(toEndSwitch('credits', s, dur));
+        const remove = button('Remove', 'btn insp-btn btn-sm insp-sec-remove', function () { removeSection(i); });
+        remove.prepend(el('i', 'bi bi-x-lg'));
+        remove.setAttribute('aria-label', `Remove credits section ${i + 1}`);
+        // A file keeps at least one section: the editor has no way to say "no credits".
+        remove.disabled = m.sections.length === 1;
+        top.appendChild(remove);
+        row.appendChild(top);
+        if (i === m.sel) {
+            const body = el('div', 'insp-sec-body');
+            body.append(startsLine('credits'), endsLine('credits', s, null));
+            row.appendChild(body);
+        }
+        return row;
+    }
+
+    function creditsSections(sec, dur) {
+        const m = state.adjust.model.credits;
+        const overlaps = overlappingSections(m.sections);
+        const list = el('div', 'insp-secs');
+        m.sections.forEach(function (_, i) { list.appendChild(sectionRow(i, dur, overlaps)); });
+        sec.appendChild(list);
+        const last = m.sections[m.sections.length - 1];
+        const add = button('Add a credits section', 'btn insp-btn btn-sm insp-sec-add', addSection);
+        add.prepend(el('i', 'bi bi-plus-lg'));
+        add.id = 'inspAddSection';
+        add.disabled = m.sections.length >= MAX_CREDITS_SECTIONS || last.toEnd || last.end + NEW_SECTION_GAP_MS >= dur;
+        sec.appendChild(add);
+    }
+
     function adjustSection(type, dur) {
         const m = state.adjust.model[type];
         const sec = el('div', 'insp-adjust-type');
         sec.dataset.adjust = type;
         const head = el('div', 'insp-adjust-type-head');
-        head.append(dot(tone(type)), el('span', '', TYPE_LABELS[type]), el('span', 'insp-mono insp-adjust-range insp-t-' + tone(type), adjustRange(m)));
+        const range = m.sections ? m.sections.map(adjustRange).join(', ') : adjustRange(m);
+        head.append(dot(tone(type)), el('span', '', TYPE_LABELS[type]), el('span', 'insp-mono insp-adjust-range insp-t-' + tone(type), range));
         sec.appendChild(head);
-        const starts = el('div', 'insp-adjust-line');
-        starts.append(el('div', 'insp-adjust-label', 'Starts'), edgeRow(type, 'start'));
-        sec.appendChild(starts);
-        const ends = el('div', 'insp-adjust-line');
-        const endBody = el('div', 'insp-adjust-ends');
-        if (TO_END_TYPES.indexOf(type) !== -1) {
-            const sw = el('label', 'insp-toend');
-            const input = el('input');
-            input.type = 'checkbox';
-            input.id = `inspToEnd-${type}`;
-            input.checked = m.toEnd;
-            input.addEventListener('change', function () {
-                m.toEnd = input.checked;
-                if (!m.toEnd && m.end >= dur - END_OF_FILE_MS) m.end = Math.max(m.start + 1000, dur - 10000);
-                m.changed = true;
-                render();
-            });
-            sw.append(input, `Runs to the end of the file (${clock(dur)})`);
-            endBody.appendChild(sw);
+        if (m.sections) {
+            creditsSections(sec, dur);
+            return sec;
         }
-        if (!m.toEnd) endBody.appendChild(edgeRow(type, 'end'));
-        ends.append(el('div', 'insp-adjust-label', 'Ends'), endBody);
-        sec.appendChild(ends);
+        sec.appendChild(startsLine(type));
+        sec.appendChild(endsLine(type, m, TO_END_TYPES.indexOf(type) !== -1 ? toEndSwitch(type, m, dur) : null));
+        if (m.rest && m.rest.length) {
+            sec.appendChild(el('div', 'insp-small insp-adjust-rest',
+                `Other ${TYPE_WORDS[type]} kept as they are: ${m.rest.map(function (x) { return rangeText(x, dur); }).join(', ')}`));
+        }
         return sec;
     }
 
@@ -2761,9 +2942,9 @@
             // Round starting times, never something a source would answer, so they can't be read as a finding
             // (tests/markers/test_api_markers_edit.py keeps a copy of them: change both together).
             if (type === 'intro') state.adjust.model.intro = { start: 0, end: ADD_HEAD_MS, toEnd: false, changed: true };
-            else state.adjust.model.credits = { start: Math.max(0, dur - ADD_TAIL_MS), end: dur, toEnd: true, changed: true };
+            else state.adjust.model.credits = { sections: [{ start: Math.max(0, dur - ADD_TAIL_MS), end: dur, toEnd: true }], sel: 0, changed: true };
             render();
-            if (timeline) timeline.goTo(state.adjust.model[type].start, null, true);
+            if (timeline) timeline.goTo(spanOf(type).start, null, true);
         });
         b.id = `inspAdd-${type}`;
         row.append(text, b);
@@ -2775,7 +2956,7 @@
         row.dataset.cantAdjust = type;
         const text = el('div');
         const title = el('div', 'insp-adjust-note-title');
-        title.append(dot(tone(type)), `${TYPE_LABELS[type]} · ${rangeText(decided(type), duration())}`);
+        title.append(dot(tone(type)), `${TYPE_LABELS[type]} · ${rangesText(type, duration())}`);
         text.append(title, el('div', 'insp-small', `No server with Intro & Credits on for this file shows ${TYPE_PLURALS[type]}. Nothing to adjust.`));
         row.appendChild(text);
         return row;
@@ -2793,10 +2974,13 @@
         const dur = duration();
         for (const type of adjustTypes()) {
             const m = state.adjust.model[type];
-            const end = m.toEnd ? dur : m.end;
             const plural = type === 'credits';
-            if (end <= m.start) return `The ${TYPE_WORDS[type]} ${plural ? 'have' : 'has'} to end after ${plural ? 'they start' : 'it starts'}.`;
-            if (m.start >= dur) return `The ${TYPE_WORDS[type]} ${plural ? 'have' : 'has'} to start inside the file.`;
+            for (const span of (m.sections || [m])) {
+                const end = span.toEnd ? dur : span.end;
+                if (end <= span.start) return `The ${TYPE_WORDS[type]} ${plural ? 'have' : 'has'} to end after ${plural ? 'they start' : 'it starts'}.`;
+                if (span.start >= dur) return `The ${TYPE_WORDS[type]} ${plural ? 'have' : 'has'} to start inside the file.`;
+            }
+            if (m.sections && overlappingSections(m.sections).size) return "Couldn't save the markers: credits sections overlap";
         }
         return '';
     }
@@ -2867,9 +3051,13 @@
 
     async function saveAdjust() {
         const dur = duration();
-        const markers = adjustTypes().map(function (t) {
+        const markers = [];
+        adjustTypes().forEach(function (t) {
             const m = state.adjust.model[t];
-            return { type: t, start_ms: m.start, end_ms: m.toEnd ? null : Math.min(m.end, dur) };
+            (m.sections || [m]).forEach(function (x) {
+                markers.push({ type: t, start_ms: x.start, end_ms: x.toEnd ? null : Math.min(x.end, dur) });
+            });
+            (m.rest || []).forEach(function (x) { markers.push({ type: t, start_ms: x.start_ms, end_ms: x.end_ms }); });
         });
         // Another file may be open by the time the answer arrives: only this edit's own state is touched then.
         const adj = state.adjust;
@@ -2888,7 +3076,8 @@
                 return;
             }
             adj.saving = false;
-            adj.error = `Couldn't save these times: ${e.message}`;
+            // The server's own text already reads "Couldn't save the markers: <reason>".
+            adj.error = /^Couldn't /.test(e.message) ? e.message : `Couldn't save these times: ${e.message}`;
             render();
         }
     }
@@ -2928,7 +3117,7 @@
         }
         if (/earlier file/i.test(row.detail || '')) return { icon: 'warn', text: 'Made for an earlier version of this file, so not used' };
         const d = decision(row.type);
-        const m = decided(row.type);
+        const m = spanNear(row.type, row.start_ms);
         const extra = [];
         if (row.source === 'season_audio' || row.source === 'season_audio_previous') {
             const match = /^(\d+)\s*\/\s*(\d+)$/.exec(row.label || '');
@@ -2977,8 +3166,7 @@
         const found = el('div', 'insp-ev-found');
         locked.forEach(function (t, i) {
             if (i) found.append(' · ');
-            const m = decided(t);
-            found.append(`${TYPE_LABELS[t]} `, el('span', 'insp-mono insp-t-' + tone(t), rangeText(m, dur)));
+            found.append(`${TYPE_LABELS[t]} `, el('span', 'insp-mono insp-t-' + tone(t), rangesText(t, dur)));
         });
         const row = evidenceRow('you', 'locked', 'bi-lock-fill', 'You', at ? `Set by you on ${day(at)}` : 'Set by you', found,
             `Locked · later checks keep ${locked.length === 1 && locked[0] !== 'credits' ? 'it' : 'them'}`);

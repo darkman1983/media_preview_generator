@@ -8,6 +8,7 @@ instead of nothing found; anything else reads and decides it exactly as before.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
 from dataclasses import replace
@@ -857,7 +858,7 @@ class TestADetectorSkippedForEvidenceALaterStepDrops:
         assert detectors.credits.call_count == 1
         credits = _decision(store, media, T.CREDITS)
         assert (credits.status, credits.reason) == (DecisionStatus.DECIDED, "sources agree: introdb, credits_text")
-        assert "credits_text" in store.get_markers(rec.id)[T.CREDITS].decided_by
+        assert "credits_text" in store.get_markers(rec.id)[T.CREDITS][0].decided_by
 
     def test_an_answer_read_again_and_flagged_stale_reads_the_file_in_the_same_run(self, store, media):
         # Nothing of ours on the item: the older answer is read again, and Plex now says its credits are stale.
@@ -910,6 +911,21 @@ class TestADetectorSkippedForEvidenceALaterStepDrops:
         assert handed is None
         assert detectors.credits.call_count == 1
         assert _decision(store, media, T.CREDITS).reason == "sources agree: introdb, credits_text"
+
+    def test_a_check_stage_whose_decided_credits_a_later_source_drops_writes_nothing(self, store, media):
+        # Credits were decided with Plex's older answer when credit text's turn came; the server-markers step, which runs
+        # last, drops that answer and leaves them undecided. Publishing then would delete the credits sent before.
+        reg, detectors, plex, clients, rec = self._decided_with_an_older_readers_answer(store, media)
+        sent = store.get_publish_state(rec.id, "plex-1").markers
+        plex.write.reset_mock()
+        season, text = detectors.specs
+        detectors.specs = (season, dataclasses.replace(text, reads_every_answer=True))
+
+        handed = self._run_again(store, media, reg, detectors, plex, clients, stage="check")
+
+        assert handed is None
+        plex.write.assert_not_called()
+        assert store.get_publish_state(rec.id, "plex-1").markers == sent
 
     def test_an_online_source_skipped_the_same_way_is_asked_in_the_same_run(self, store, media):
         # Credits only. Run 1: SkipDB and Plex's credits agree; IntroDB isn't set up yet and credit text finds nothing.
@@ -1087,7 +1103,7 @@ class TestReadAsBefore:
             FileIdentity(movie, st.st_size, st.st_mtime_ns), duration_ms=DUR, season_key=None, is_movie=True
         )
         locked = Marker(T.CREDITS, 1_250_000, DUR, ("user",), locked=True)
-        store.lock_marker(rec.id, locked)
+        store.lock_marker(rec.id, (locked,))
         detectors = _Detectors()
         plex = ready_publisher()
 
@@ -1368,7 +1384,7 @@ class TestSeasonAudioBesidePlexsOwnIntro:
 
         intro = _decision(store, media, T.INTRO)
         assert (intro.status, intro.reason) == (DecisionStatus.DECIDED, "single source (season_audio)")
-        assert store.get_markers(store.get_file(media).id)[T.INTRO] == self.AUDIO_ONLY
+        assert store.get_markers(store.get_file(media).id)[T.INTRO][0] == self.AUDIO_ONLY
         assert [m for m in plex.write.call_args.args[1] if m.type is T.INTRO] == [self.AUDIO_ONLY]
 
     def test_a_disagreeing_plex_intro_leaves_the_intro_undecided(self, store, media):
